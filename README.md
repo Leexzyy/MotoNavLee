@@ -8,6 +8,10 @@ Android 手机配合 ESP32-S3 圆屏的导航项目。当前 App 8.3.19，微雪
 
 **上图为 AI 模拟效果，非实机截图。** 手机负责定位、路线与数据处理，圆屏展示导航、天气和音乐控制信息。
 
+## iPhone 版
+
+本 fork 增加了 iOS 客户端，支持 Apple 地图驾车路线、圆屏连接与主题切换，以及可选的和风天气。构建与安装步骤见 [iOS 说明](ios/README.md)。
+
 ## 装到车上是什么样
 
 <img src="docs/media/photos/installation.jpg" width="560" alt="MotoNav 圆屏安装实拍，车辆停放状态">

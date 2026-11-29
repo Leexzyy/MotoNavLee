@@ -22,3 +22,10 @@ output/
 .env
 .env.*
 private*
+
+# Local iOS signing and Xcode state
+xcuserdata/
+*.xcuserstate
+*.mobileprovision
+*.ipa
+.DS_Store
