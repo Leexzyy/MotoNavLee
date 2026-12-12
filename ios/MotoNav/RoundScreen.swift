@@ -8,6 +8,8 @@ final class RoundScreen: NSObject, ObservableObject, CBCentralManagerDelegate, C
     @Published private(set) var connected = false
     @Published private(set) var battery: Int?
     @Published private(set) var linkReady = false
+    @Published private(set) var basemapDelivery: String?
+    private(set) var needsBasemapRetry = false
 
     private let service = CBUUID(string: "6e400001-b5a3-f393-e0a9-e50e24dcca9e")
     private let rxID = CBUUID(string: "6e400002-b5a3-f393-e0a9-e50e24dcca9e")
@@ -17,6 +19,7 @@ final class RoundScreen: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private var receiver: CBCharacteristic?
     private var pending: [(String, Data)] = []
     private var sending = false
+    private var inFlightKey: String?
     private var wantsScan = false
     private var target: UUID?
     private var heartbeat: Timer?
@@ -113,9 +116,12 @@ final class RoundScreen: NSObject, ObservableObject, CBCentralManagerDelegate, C
     private func resetLink() {
         connected = false
         linkReady = false
+        basemapDelivery = nil
+        needsBasemapRetry = false
         receiver = nil
         battery = nil
         sending = false
+        inFlightKey = nil
         pending.removeAll()
         heartbeat?.invalidate()
         heartbeat = nil
@@ -137,34 +143,45 @@ final class RoundScreen: NSObject, ObservableObject, CBCentralManagerDelegate, C
             return
         }
         receiver = rx
-        status = "等待配对，请查看圆屏上的配对码"
+        status = "正在确认圆屏连接"
         device.setNotifyValue(true, for: tx)
     }
 
     func peripheral(_ device: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        guard error == nil, characteristic.isNotifying, let receiver else { return }
-        device.writeValue(Data("P".utf8), for: receiver, type: .withResponse)
+        guard device.identifier == target, characteristic.uuid == txID else { return }
+        guard error == nil, characteristic.isNotifying, let receiver else {
+            status = "无法订阅圆屏状态，请重新连接"
+            return
+        }
+        guard !linkReady else { return }
+        // Write to the protected channel so iOS can restore the bond or show its pairing dialog.
+        // The firmware answers this query only after authentication.
+        sending = true
+        device.writeValue(Data("#GB?".utf8), for: receiver, type: .withResponse)
     }
 
     func peripheral(_ device: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard error == nil, let data = characteristic.value,
+        guard device.identifier == target, characteristic.uuid == txID,
+              error == nil, let data = characteristic.value,
               let message = String(data: data, encoding: .utf8) else { return }
         let fields = message.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",")
-        if fields == ["U", "1"], !linkReady {
-            linkReady = true
-            status = "圆屏已配对"
-            if let desiredBrightness { brightness(desiredBrightness) }
-            restartTransfers()
-            heartbeat = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-                self?.send("P", key: "heartbeat")
-                self?.enqueueTransfers()
-            }
-        } else if fields.count >= 2, fields[0] == "V" {
-            battery = Int(fields[1]).flatMap { (0...100).contains($0) ? $0 : nil }
+        if fields == ["U", "1"] || fields == ["CAP", "BLD", "1"] {
+            confirmLink()
+        } else if fields.count == 5, fields[0] == "V",
+                  let percent = Int(fields[1]), (-1...100).contains(percent),
+                  fields[2] == "0" || fields[2] == "1",
+                  fields[3] == "0" || fields[3] == "1", Int(fields[4]) != nil {
+            // Firmware 7.8.11 emits battery notifications only on an authenticated link.
+            battery = percent >= 0 ? percent : nil
+            confirmLink()
         } else if fields.count == 3, fields[0] == "K",
                   let type = UInt8(fields[1]), let layer = ScreenProtocol.Layer(rawValue: type),
                   let id = UInt8(fields[2]), transfers[layer]?.id == id {
             transfers[layer]?.acknowledged = true
+            if layer == .map {
+                basemapDelivery = "圆屏已接收底图"
+                needsBasemapRetry = false
+            }
             pending.removeAll { $0.0 == layer.queueKey }
             enqueueTransfers()
         } else if fields.count >= 3, fields[0] == "T", fields[1] == "M" {
@@ -172,11 +189,25 @@ final class RoundScreen: NSObject, ObservableObject, CBCentralManagerDelegate, C
         }
     }
 
+    private func confirmLink() {
+        guard !linkReady else { return }
+        status = "圆屏已配对"
+        linkReady = true
+        if let desiredBrightness { brightness(desiredBrightness) }
+        restartTransfers()
+        heartbeat = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            self?.send("P", key: "heartbeat")
+            self?.enqueueTransfers()
+        }
+    }
+
     func peripheral(_ device: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard device.identifier == target, characteristic.uuid == rxID else { return }
         if error != nil, linkReady {
             status = "圆屏写入失败"
         }
         sending = false
+        inFlightKey = nil
         pump()
     }
 
@@ -193,7 +224,11 @@ final class RoundScreen: NSObject, ObservableObject, CBCentralManagerDelegate, C
     }
 
     func setRoute(_ data: Data?) { setLayer(.route, data: data) }
-    func setBasemap(_ data: Data?) { setLayer(.map, data: data) }
+    func setBasemap(_ data: Data?) {
+        needsBasemapRetry = false
+        basemapDelivery = data == nil ? nil : "正在发送底图到圆屏"
+        setLayer(.map, data: data)
+    }
 
     private func setLayer(_ layer: ScreenProtocol.Layer, data: Data?) {
         pending.removeAll { $0.0 == layer.queueKey }
@@ -222,8 +257,16 @@ final class RoundScreen: NSObject, ObservableObject, CBCentralManagerDelegate, C
         let mtu = min(peripheral.maximumWriteValueLength(for: .withResponse),
                       peripheral.maximumWriteValueLength(for: .withoutResponse))
         for layer in ScreenProtocol.Layer.allCases {
-            guard var transfer = transfers[layer], !transfer.acknowledged, transfer.attempts < 3,
-                  !pending.contains(where: { $0.0 == layer.queueKey }) else { continue }
+            guard var transfer = transfers[layer], !transfer.acknowledged,
+                  !pending.contains(where: { $0.0 == layer.queueKey }),
+                  inFlightKey != layer.queueKey else { continue }
+            guard transfer.attempts < 3 else {
+                if layer == .map {
+                    basemapDelivery = "圆屏未确认底图，可重新点选主题重试"
+                    needsBasemapRetry = true
+                }
+                continue
+            }
             let packets = ScreenProtocol.packets(transfer.data, layer: layer, id: transfer.id, mtu: mtu)
             transfer.attempts += 1
             transfers[layer] = transfer
@@ -234,9 +277,10 @@ final class RoundScreen: NSObject, ObservableObject, CBCentralManagerDelegate, C
 
     private func pump() {
         guard !sending, linkReady, !pending.isEmpty, let peripheral, let receiver else { return }
-        let next = pending.removeFirst().1
+        let (key, next) = pending.removeFirst()
         guard next.count <= peripheral.maximumWriteValueLength(for: .withResponse) else { return }
         sending = true
+        inFlightKey = key
         peripheral.writeValue(next, for: receiver, type: .withResponse)
     }
 }
